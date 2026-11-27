@@ -1,0 +1,1535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Forest Sentry - Side-View Radar Defense</title>
+<style>
+  /* Full-window dark backdrop; the canvas is centred and scaled by JS. */
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #1b1226;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    /* Crisp, blocky pixels when the low-res canvas is scaled up */
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+    touch-action: none;
+    cursor: crosshair;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    outline: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Forest Sentry side-view radar defense game"></canvas>
+<noscript>This game needs JavaScript.</noscript>
+
+<script>
+(() => {
+'use strict';
+
+/* =====================================================================
+ *  FOREST SENTRY - side-view retro radar defense (single file)
+ *  ---------------------------------------------------------------
+ *  - Internal resolution 480x320, scaled up with `image-rendering: pixelated`.
+ *  - Every sprite, line, circle and glyph is drawn with 1px fillRects so
+ *    nothing is anti-aliased.
+ *  - Sounds are synthesised live with the Web Audio API.
+ *
+ *  HOW IT PLAYS
+ *  - You command a mobile battery (radar truck + 6 launcher trucks) at the
+ *    centre of the screen: an air-defence line. The friendly BASE sits a little
+ *    way behind you, to the left, and is too far off-screen to be seen. Enemy
+ *    missiles try to fly past your line and hit it - its health shows in the HUD.
+ *  - The radar and the enemy missiles share ONE operational range
+ *    (RANGE below): missiles enter play exactly at the edge of the scope
+ *    and fly across the sky toward the base. Everything the radar can see
+ *    can also be locked and shot (interceptors self-destruct at the same
+ *    range), so you can kill missiles on the scope before they ever appear
+ *    on the main screen, and while they cross the sky.
+ *  - Click a blip on the radar to start a lock. The scan then DWELLS on
+ *    that one target for a moment and every other blip goes blind.
+ *  - When the dwell finishes, the closest ready launcher fires a guided
+ *    interceptor. Launchers have limited ammo, per-round reload timers
+ *    and a short cycle cooldown, so mashing the radar just wastes time.
+ * ===================================================================== */
+
+/* ---------------------------------------------------------------------
+ *  Constants & tuning
+ * ------------------------------------------------------------------- */
+const W = 480, H = 320;                  // logical resolution
+const TAU = Math.PI * 2;
+const GROUND_Y = 264;                    // surface line: missiles explode here
+const VEH_Y = 268;                       // bottom of vehicle wheels
+const BX = W / 2;                        // centre of the player's battery (radar station)
+const BASE_X = -140;                     // the friendly base: behind the battery and OFF-SCREEN to the left
+const BASE_SPREAD = 42;                  // missiles aim within +/- this many px of BASE_X
+
+const LAUNCHER_OFFSETS = [-102, -68, -34, 34, 68, 102];
+const MAX_AMMO   = 3;                    // rounds per launcher
+const RELOAD_TIME = 4.2;                 // seconds to reload ONE round
+const COOLDOWN   = 0.8;                  // launcher is not "ready" this long after a shot
+
+const INT_TURN  = 6.5;                   // interceptor homing turn rate (rad/s)
+const INT_START = 90;                    // interceptor launch speed (px/s)
+const INT_MAX   = 240;                   // interceptor top speed
+const INT_ACC   = 260;                   // interceptor acceleration
+const FUSE_R    = 9;                     // proximity fuse distance
+const BLAST_R   = 22;                    // enemies inside the blast die
+
+// Corner radar (half-disc sector scope; the base sits at the flat edge)
+const PANEL = { x: 324, y: 6, w: 148, h: 86 };
+const RR = 68;                           // scope radius in screen px
+const RX = 398, RY = 78;                 // scope centre (the base, at ground level)
+const RANGE = 520;                       // THE shared range: scope radius == missile spawn distance == lock range
+const RS = RR / RANGE;                   // world -> scope scale
+const SWEEP_PERIOD = 2.2;                // seconds per sweep
+const DWELL = 1.0;                       // seconds the scan lingers to lock a target
+const BLIP_FADE = 2.4;                   // seconds before a swept blip fades out
+const LOCK_R = 13;                       // generous click radius, in scope px
+
+const MUTE_RECT   = { x: W - 24, y: H - 22, w: 20, h: 18 };
+const START_BTN   = { x: 190, y: 178, w: 100, h: 26 };
+const RESTART_BTN = { x: 175, y: 198, w: 130, h: 28 };
+
+const COL = {
+  outline: '#543847', dark: '#2b2233',
+  red: '#e8412c', orange: '#f7a41d', yellow: '#fff04a',
+  white: '#ffffff', green: '#73bf2e', cyan: '#5ee0ff',
+  phosphor: '#39ff6a'
+};
+
+/* ---------------------------------------------------------------------
+ *  Small helpers
+ * ------------------------------------------------------------------- */
+const rnd   = (a, b) => a + Math.random() * (b - a);
+const rndi  = (a, b) => Math.floor(rnd(a, b + 1));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const mod   = (a, n) => ((a % n) + n) % n;
+const angDiff = (a, b) => mod(a - b + Math.PI, TAU) - Math.PI;   // shortest signed a-b
+const pad = (n, len) => String(n).padStart(len, '0');
+const onScreen = o => o.x >= -4 && o.x <= W + 4 && o.y >= -4 && o.y <= GROUND_Y;
+
+function store(key, val) { try { localStorage.setItem(key, String(val)); } catch (e) {} }
+function load(key, def)  { try { const v = localStorage.getItem(key); return v === null ? def : v; } catch (e) { return def; } }
+
+/* ---------------------------------------------------------------------
+ *  Canvas setup and integer-ish scaling
+ * ------------------------------------------------------------------- */
+const canvas = document.getElementById('game');
+canvas.width = W; canvas.height = H;
+const ctx = canvas.getContext('2d', { alpha: false });
+let g = ctx;                       // "current" drawing context (swapped while pre-rendering)
+ctx.imageSmoothingEnabled = false;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  let s = Math.min(window.innerWidth * dpr / W, window.innerHeight * dpr / H);
+  if (s >= 1) s = Math.floor(s);             // whole-number scale = perfectly crisp pixels
+  canvas.style.width  = (W * s / dpr) + 'px';
+  canvas.style.height = (H * s / dpr) + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------------------------------------------------------------------
+ *  Pixel drawing primitives (no anti-aliasing anywhere)
+ * ------------------------------------------------------------------- */
+function rect(x, y, w, h, c) {
+  g.fillStyle = c;
+  g.fillRect(Math.round(x), Math.round(y), w, h);
+}
+
+function fillCircle(cx, cy, r, c) {
+  g.fillStyle = c;
+  cx = Math.round(cx); cy = Math.round(cy); r = Math.round(r);
+  if (r <= 0) { g.fillRect(cx, cy, 1, 1); return; }
+  const rr = (r + 0.5) * (r + 0.5);
+  for (let dy = -r; dy <= r; dy++) {
+    const w = Math.floor(Math.sqrt(rr - dy * dy));
+    g.fillRect(cx - w, cy + dy, w * 2 + 1, 1);
+  }
+}
+
+// Upper half of a disc (flat edge at cy)
+function halfDisc(cx, cy, r, c) {
+  g.fillStyle = c;
+  const rr = (r + 0.5) * (r + 0.5);
+  for (let dy = 0; dy <= r; dy++) {
+    const w = Math.floor(Math.sqrt(rr - dy * dy));
+    g.fillRect(cx - w, cy - dy, w * 2 + 1, 1);
+  }
+}
+
+// Pixel arc over the upper half plane (a0..a1 in radians, 0 = right, PI = left)
+function arc(cx, cy, r, c, dotted, a0 = 0, a1 = Math.PI) {
+  g.fillStyle = c;
+  const n = Math.max(8, Math.ceil(r * (a1 - a0) * 1.2));
+  for (let k = 0; k <= n; k += dotted ? 2 : 1) {
+    const a = a0 + (a1 - a0) * k / n;
+    g.fillRect(Math.round(cx + Math.cos(a) * r), Math.round(cy - Math.sin(a) * r), 1, 1);
+  }
+}
+
+// Bresenham line. on/per/off make it dashed ("on" pixels out of every "per").
+function pline(x0, y0, x1, y1, c, on = 0, per = 0, off = 0) {
+  x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+  g.fillStyle = c;
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy, n = 0;
+  for (;;) {
+    if (!per || ((n + off) % per) < on) g.fillRect(x0, y0, 1, 1);
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+    n++;
+  }
+}
+
+// Four-corner square reticle bracketing a point (half-size h, corner length l).
+function reticle(x, y, h, l, c) {
+  x = Math.round(x); y = Math.round(y);
+  const draw = (ox, oy, col) => {
+    g.fillStyle = col;
+    g.fillRect(x - h + ox, y - h + oy, l, 1);          g.fillRect(x - h + ox, y - h + oy, 1, l);
+    g.fillRect(x + h - l + 1 + ox, y - h + oy, l, 1);  g.fillRect(x + h + ox, y - h + oy, 1, l);
+    g.fillRect(x - h + ox, y + h + oy, l, 1);          g.fillRect(x - h + ox, y + h - l + 1 + oy, 1, l);
+    g.fillRect(x + h - l + 1 + ox, y + h + oy, l, 1);  g.fillRect(x + h + ox, y + h - l + 1 + oy, 1, l);
+  };
+  draw(1, 1, COL.dark);      // drop shadow keeps it readable on any background
+  draw(0, 0, c);
+}
+
+/* ---------------------------------------------------------------------
+ *  3x5 pixel font
+ * ------------------------------------------------------------------- */
+const FONT = {
+  'A':'010101111101101','B':'110101110101110','C':'011100100100011','D':'110101101101110',
+  'E':'111100110100111','F':'111100110100100','G':'011100101101011','H':'101101111101101',
+  'I':'111010010010111','J':'001001001101010','K':'101101110101101','L':'100100100100111',
+  'M':'101111111101101','N':'110101101101101','O':'010101101101010','P':'110101110100100',
+  'Q':'010101101110011','R':'110101110101101','S':'011100010001110','T':'111010010010010',
+  'U':'101101101101111','V':'101101101101010','W':'101101111111101','X':'101101010101101',
+  'Y':'101101010010010','Z':'111001010100111',
+  '0':'111101101101111','1':'010110010010111','2':'110001010100111','3':'110001010001110',
+  '4':'101101111001001','5':'111100110001110','6':'011100111101111','7':'111001010010010',
+  '8':'111101111101111','9':'111101111001110',
+  ':':'000010000010000','.':'000000000000010','!':'010010010000010','-':'000000111000000',
+  '/':'001001010100100','+':'000010111010000','?':'110001010000010',',':'000000000010100',
+  "'":'010010000000000','%':'101001010100101','=':'000111000111000'
+};
+
+function textWidth(s, sc) { return s.length * 4 * sc - sc; }
+
+function textPath(s, x, y, sc, ox, oy) {
+  let cx = x;
+  for (const ch of s) {
+    const gl = FONT[ch];
+    if (gl) for (let i = 0; i < 15; i++) {
+      if (gl[i] === '1') g.rect(cx + ox + (i % 3) * sc, y + oy + Math.floor(i / 3) * sc, sc, sc);
+    }
+    cx += 4 * sc;
+  }
+}
+
+function text(str, x, y, sc, color, o = {}) {
+  const s = String(str).toUpperCase();
+  const outline = o.outline === undefined ? COL.dark : o.outline;
+  const thick = o.thick || 1;
+  const w = textWidth(s, sc);
+  if (o.align === 'center') x -= w / 2; else if (o.align === 'right') x -= w;
+  x = Math.round(x); y = Math.round(y);
+  if (outline) {
+    g.fillStyle = outline; g.beginPath();
+    for (let dx = -thick; dx <= thick; dx++) for (let dy = -thick; dy <= thick; dy++) {
+      if (dx || dy) textPath(s, x, y, sc, dx, dy);
+    }
+    g.fill();
+  }
+  if (o.shadow) {                              // bevel / drop shadow colour
+    g.fillStyle = o.shadow; g.beginPath(); textPath(s, x, y, sc, 0, Math.max(1, Math.round(sc / 3))); g.fill();
+  }
+  g.fillStyle = color; g.beginPath(); textPath(s, x, y, sc, 0, 0); g.fill();
+}
+
+function panel(x, y, w, h) {
+  rect(x, y, w, h, COL.outline);
+  rect(x + 1, y + 1, w - 2, h - 2, '#ded895');
+  rect(x + 3, y + 3, w - 6, h - 6, '#f1ecb8');
+}
+
+function button(r, label, hover) {
+  rect(r.x, r.y, r.w, r.h, COL.outline);
+  rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, hover ? '#8fd14f' : COL.green);
+  rect(r.x + 1, r.y + 1, r.w - 2, 2, '#b6ec78');
+  rect(r.x + 1, r.y + r.h - 4, r.w - 2, 3, '#4b8a15');
+  text(label, r.x + r.w / 2, r.y + Math.round((r.h - 10) / 2) - 1, 2, '#ffffff', { align: 'center' });
+}
+
+function bar(x, y, w, h, frac, color) {
+  rect(x - 1, y - 1, w + 2, h + 2, COL.dark);
+  rect(x, y, w, h, '#4a3a55');
+  const fw = Math.round(w * clamp(frac, 0, 1));
+  rect(x, y, fw, h, color);
+  rect(x, y, fw, 1, 'rgba(255,255,255,0.45)');
+  for (let sx = x + 6; sx < x + w; sx += 6) rect(sx, y, 1, h, COL.dark);   // segment ticks
+}
+
+/* ---------------------------------------------------------------------
+ *  Audio: tiny 8-bit synth built on the Web Audio API
+ * ------------------------------------------------------------------- */
+const Sound = {
+  ctx: null, master: null, noise: null,
+  muted: load('forestSentryMute', '0') === '1',
+  last: {},
+
+  init() {
+    if (this.ctx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.55;
+      this.master.connect(this.ctx.destination);
+      // One second of white noise, re-used for every explosion / whoosh
+      const len = this.ctx.sampleRate;
+      this.noise = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = this.noise.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { this.ctx = null; }
+  },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  setMuted(m) {
+    this.muted = m;
+    store('forestSentryMute', m ? '1' : '0');
+    if (this.master) this.master.gain.value = m ? 0 : 0.55;
+  },
+  // Rate limiter so many simultaneous events don't turn into noise soup
+  ok(name, gap) {
+    const now = performance.now();
+    if (this.last[name] && now - this.last[name] < gap) return false;
+    this.last[name] = now; return true;
+  },
+  tone(f0, f1, dur, type, vol, delay = 0) {
+    if (!this.ctx || this.muted) return;
+    const c = this.ctx, t = c.currentTime + delay;
+    const o = c.createOscillator(), gn = c.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+    gn.gain.setValueAtTime(vol, t);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(gn).connect(this.master);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  hiss(dur, vol, f0, f1, type = 'lowpass', delay = 0) {
+    if (!this.ctx || this.muted) return;
+    const c = this.ctx, t = c.currentTime + delay;
+    const src = c.createBufferSource(); src.buffer = this.noise;
+    const f = c.createBiquadFilter(); f.type = type;
+    f.frequency.setValueAtTime(f0, t);
+    f.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    const gn = c.createGain();
+    gn.gain.setValueAtTime(vol, t);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f).connect(gn).connect(this.master);
+    src.start(t, Math.random() * 0.5); src.stop(t + dur + 0.02);
+  },
+
+  lock()     { this.tone(1760, 1760, 0.05, 'square', 0.10); this.tone(2637, 2637, 0.09, 'square', 0.10, 0.055); },
+  acquire()  { this.hiss(0.2, 0.06, 3500, 900, 'bandpass'); this.tone(500, 500, 0.05, 'square', 0.06); },
+  tick(f)    { this.tone(f, f, 0.04, 'square', 0.05); },
+  launch()   { this.hiss(0.3, 0.16, 500, 2400, 'bandpass', 0.04); this.tone(180, 620, 0.24, 'sawtooth', 0.07, 0.04); },
+  explode()  { this.hiss(0.4, 0.32, 2200, 160); this.tone(160, 40, 0.3, 'square', 0.14); },
+  baseHit()  { this.hiss(0.8, 0.55, 2800, 90); this.tone(100, 28, 0.7, 'sawtooth', 0.30); this.tone(70, 25, 0.5, 'square', 0.2); },
+  dry()      { this.tone(130, 90, 0.07, 'square', 0.10); this.tone(110, 80, 0.07, 'square', 0.08, 0.08); },
+  reload()   { if (this.ok('reload', 70)) this.tone(900, 1350, 0.06, 'triangle', 0.07); },
+  ping()     { if (this.ok('ping', 140)) this.tone(1250, 1200, 0.035, 'sine', 0.035); },
+  warn()     { this.tone(440, 440, 0.09, 'square', 0.07); this.tone(330, 330, 0.09, 'square', 0.07, 0.11); },
+  repair()   { this.tone(700, 1400, 0.12, 'triangle', 0.10); },
+  click()    { this.tone(600, 900, 0.05, 'square', 0.07); },
+  beep(f)    { this.tone(f, f, 0.12, 'square', 0.10); },
+  start()    { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.1, 'square', 0.10, i * 0.075)); },
+  gameOver() { [440, 392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.96, 0.22, 'square', 0.12, i * 0.2)); }
+};
+
+/* ---------------------------------------------------------------------
+ *  Pre-rendered static art: sky, mountains, forest + ground, clouds
+ * ------------------------------------------------------------------- */
+const skyCanvas = document.createElement('canvas');
+const fgCanvas  = document.createElement('canvas');
+skyCanvas.width = fgCanvas.width = W;
+skyCanvas.height = fgCanvas.height = H;
+
+function buildSky() {
+  g = skyCanvas.getContext('2d');
+  const bands = ['#3f9fc3', '#4aa9cb', '#58b4d3', '#6bc0da', '#81cde1', '#9bd9e6', '#b6e4ea', '#cdeeee'];
+  const bh = Math.ceil(GROUND_Y / bands.length);
+  for (let i = 0; i < bands.length; i++) rect(0, i * bh, W, bh + 1, bands[i]);
+  rect(0, GROUND_Y, W, H - GROUND_Y, bands[bands.length - 1]);
+  // Ordered-dither the band edges so the gradient looks hand-pixelled
+  for (let i = 1; i < bands.length; i++) {
+    const yb = i * bh;
+    for (let row = 0; row < 4; row++) {
+      for (let x = 0; x < W; x++) {
+        if (((x * 3 + row * 5) % 5) < row + 1) rect(x, yb - 4 + row, 1, 1, bands[i]);
+      }
+    }
+  }
+
+  // Sun with a soft pixel glow
+  g.globalAlpha = 0.16; fillCircle(196, 66, 32, '#fff6c8');
+  g.globalAlpha = 0.28; fillCircle(196, 66, 23, '#fff6c8');
+  g.globalAlpha = 1;
+  fillCircle(196, 66, 15, '#f7c948'); fillCircle(196, 66, 13, '#ffe27a'); fillCircle(195, 65, 8, '#fff3a8');
+
+  // Distant snow-capped mountains (slopes facing away from the sun are shaded darker)
+  const mtn = x => 70 * Math.pow(Math.abs(Math.sin(x * 0.0105 + 0.6)), 1.3) + 22 * Math.abs(Math.sin(x * 0.031 + 1.2)) + 18;
+  for (let x = 0; x < W; x++) {
+    const h = Math.round(mtn(x)), top = GROUND_Y - h, shade = mtn(x + 3) < mtn(x);
+    rect(x, top, 1, h, shade ? '#86b0c8' : '#9ec4d8');
+    if (h > 74) rect(x, top, 1, Math.min(h - 70, 5), shade ? '#d6e6ee' : '#f2f9fc');
+  }
+  g.globalAlpha = 0.4; rect(0, GROUND_Y - 30, W, 30, '#cdeeee'); g.globalAlpha = 1;   // valley mist
+
+  // Two layers of rolling hills
+  const hill = (fn, col, hi) => {
+    for (let x = 0; x < W; x++) {
+      const h = Math.round(fn(x));
+      rect(x, GROUND_Y - h, 1, h, col);
+      rect(x, GROUND_Y - h, 1, 1, hi);
+    }
+  };
+  hill(x => 30 + 14 * Math.sin(x * 0.02 + 2) + 9 * Math.sin(x * 0.055), '#7cbf9a', '#9fd8b0');
+  hill(x => 16 + 9 * Math.sin(x * 0.03 + 0.5) + 4 * Math.sin(x * 0.08 + 1), '#5fae62', '#86cf74');
+  g = ctx;
+}
+
+// Pixel pine: dark outline pass first, then tiers painted bottom-up so upper tiers overlap lower ones
+function pine(cx, by, h, far) {
+  const pal = far ? ['#3f8f55', '#58a86a', '#2d6e41', '#256338'] : ['#2f7d3a', '#4aa84f', '#1f5a2a', '#17491f'];
+  rect(cx - 1, by - 5, 3, 5, '#5a3d2e');
+  const tiers = h > 26 ? 4 : 3, step = Math.floor((h - 6) / tiers), th = step + 5;
+  const half = (r, k) => Math.floor(r * (0.62 + k * 0.1)) + 1;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let k = tiers - 1; k >= 0; k--) {
+      const ty = by - 5 - h + k * step;
+      for (let r = 0; r < th; r++) {
+        const hw = half(r, k), q = Math.floor(hw / 2);
+        if (pass === 0) rect(cx - hw - 1, ty + r - 1, hw * 2 + 3, 3, pal[3]);
+        else {
+          rect(cx - hw, ty + r, hw * 2 + 1, 1, pal[0]);
+          rect(cx - hw, ty + r, Math.max(1, q), 1, pal[1]);
+          rect(cx + 1 + q, ty + r, hw - q, 1, pal[2]);
+        }
+      }
+    }
+  }
+}
+
+// Round-canopy oak
+function oak(cx, by, r) {
+  rect(cx - 2, by - r - 5, 4, r + 5, '#5a3d2e');
+  rect(cx, by - r - 5, 2, r + 5, '#46301f');
+  const blobs = [[0, -r - 7, r], [-r * 0.75, -r - 3, r * 0.75], [r * 0.75, -r - 3, r * 0.75]];
+  blobs.forEach(b => fillCircle(cx + b[0], by + b[1], b[2] + 1, '#235f2a'));
+  blobs.forEach(b => fillCircle(cx + b[0], by + b[1], b[2], '#3f9a45'));
+  blobs.forEach(b => fillCircle(cx + b[0] + b[2] * 0.2, by + b[1] + b[2] * 0.35, b[2] * 0.6, '#2f7d3a'));
+  blobs.forEach(b => fillCircle(cx + b[0] - b[2] * 0.3, by + b[1] - b[2] * 0.3, b[2] * 0.5, '#68c45a'));
+}
+
+function buildForeground() {
+  g = fgCanvas.getContext('2d');
+  g.clearRect(0, 0, W, H);
+
+  // Back tree line: small hazy pines, then a denser mid forest of pines and oaks
+  for (let x = -4; x < W + 8; x += rndi(6, 10)) pine(x, GROUND_Y - rndi(1, 5), rndi(16, 26), true);
+  for (let x = rndi(0, 14); x < W + 8; x += rndi(16, 28)) {
+    if (Math.random() < 0.65) pine(x, GROUND_Y - 1, rndi(30, 48), false);
+    else oak(x, GROUND_Y - 1, rndi(8, 11));
+  }
+
+  // Undergrowth: low bushes
+  for (let bx = -6; bx < W + 6; bx += rndi(6, 11)) {
+    const r = rndi(3, 6);
+    fillCircle(bx, GROUND_Y - 1, r + 1, '#2f6e30');
+    fillCircle(bx, GROUND_Y - 1, r, '#4b9b45');
+    fillCircle(bx - 1, GROUND_Y - 3, Math.max(1, r - 3), '#7cc65a');
+  }
+
+  // Meadow flowers poking up along the tree line
+  const bloom = ['#ffe27a', '#ffffff', '#ff8fb0', '#ff6b5a', '#c8a0ff'];
+  for (let i = 0; i < 80; i++) {
+    const fx = rndi(0, W - 3), fy = GROUND_Y - rndi(1, 5);
+    rect(fx, fy + 1, 1, 3, '#2f7d3a');
+    rect(fx - 1, fy - 1, 3, 3, bloom[rndi(0, bloom.length - 1)]);
+    rect(fx, fy, 1, 1, '#f7a41d');
+  }
+
+  // Wooden fence on the right-hand side
+  for (let fx = 384; fx < 470; fx += 14) {
+    rect(fx, GROUND_Y - 11, 4, 11, COL.outline); rect(fx + 1, GROUND_Y - 10, 2, 10, '#b07a5a');
+  }
+  rect(384, GROUND_Y - 9, 86, 3, COL.outline); rect(384, GROUND_Y - 8, 86, 1, '#c99366');
+  rect(384, GROUND_Y - 4, 86, 3, COL.outline); rect(384, GROUND_Y - 3, 86, 1, '#c99366');
+
+  // Roadside sign at the left edge: the base is that way, off-screen
+  rect(22, GROUND_Y - 22, 3, 22, '#5a3d2e');
+  rect(6, GROUND_Y - 38, 36, 16, COL.outline);
+  rect(7, GROUND_Y - 37, 34, 14, '#2f6b3a');
+  rect(7, GROUND_Y - 37, 34, 1, '#4b9b55');
+  const ax = 10, ay = GROUND_Y - 33;
+  rect(ax + 2, ay, 1, 1, '#ffffff'); rect(ax + 1, ay + 1, 2, 1, '#ffffff'); rect(ax, ay + 2, 6, 1, '#ffffff');
+  rect(ax + 1, ay + 3, 2, 1, '#ffffff'); rect(ax + 2, ay + 4, 1, 1, '#ffffff');
+  text('BASE', 20, GROUND_Y - 34, 1, '#ffffff', { outline: null });
+
+  // Ground: outline, hatched grass road, then packed earth
+  rect(0, GROUND_Y, W, 2, COL.outline);
+  rect(0, GROUND_Y + 2, W, 1, '#c8f27a');
+  for (let y = GROUND_Y + 3; y < GROUND_Y + 8; y++) {
+    for (let xx = 0; xx < W; xx++) {
+      g.fillStyle = (((xx + y) >> 2) & 1) ? '#9be15d' : '#73bf2e';
+      g.fillRect(xx, y, 1, 1);
+    }
+  }
+  rect(0, GROUND_Y + 8, W, 1, '#558022');
+  rect(0, GROUND_Y + 9, W, H - GROUND_Y - 9, '#b88a5a');
+  rect(0, GROUND_Y + 9, W, 2, '#8f6340');
+  for (let i = 0; i < 260; i++) {
+    const c = ['#c9a070', '#a37446', '#8a5e38', '#d8b585'][rndi(0, 3)];
+    rect(rndi(0, W - 2), rndi(GROUND_Y + 12, H - 1), rndi(1, 2), 1, c);
+  }
+  for (let i = 0; i < 14; i++) {                         // pebbles
+    const px = rndi(0, W - 5), py = rndi(GROUND_Y + 16, H - 6);
+    rect(px, py, 4, 3, '#6b5a4a'); rect(px + 1, py, 2, 1, '#9a8a78');
+  }
+  g = ctx;
+}
+
+function makeCloud(w, h, puffs) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  g = c.getContext('2d');
+  puffs.forEach(p => fillCircle(p[0], p[1] + 1, p[2], '#cfeaf0'));
+  puffs.forEach(p => fillCircle(p[0], p[1], p[2], '#ffffff'));
+  g.clearRect(0, h - 3, w, 3);
+  g = ctx;
+  return c;
+}
+
+buildSky();
+buildForeground();
+const cloudSprites = [
+  makeCloud(46, 18, [[10, 12, 6], [20, 8, 8], [32, 11, 7], [40, 13, 5]]),
+  makeCloud(34, 14, [[8, 9, 5], [16, 6, 6], [26, 9, 5]]),
+  makeCloud(58, 20, [[10, 14, 7], [22, 9, 9], [36, 12, 8], [48, 15, 6]])
+];
+const clouds = Array.from({ length: 6 }, (_, i) => ({
+  x: rnd(0, W), y: rnd(10, 150), s: cloudSprites[i % 3], sp: rnd(3, 9)
+}));
+
+// A few birds drifting across the sky for a peaceful feel
+const birds = Array.from({ length: 4 }, () => ({
+  x: rnd(0, W), y: rnd(34, 150), sp: rnd(10, 22) * (Math.random() < 0.5 ? -1 : 1), ph: rnd(0, TAU)
+}));
+
+/* ---------------------------------------------------------------------
+ *  Game state
+ * ------------------------------------------------------------------- */
+let mode = 'title';                // 'title' | 'ready' | 'play' | 'dying' | 'over'
+let gt = 0;                        // global clock (seconds)
+let score = 0, health = 100;
+let hi = parseInt(load('forestSentryHigh', '0'), 10) || 0;
+let newBest = false;
+let spawnT = 2, shake = 0, flash = 0, flashCol = '#ffffff';
+let baseHitT = 0, dyingT = 0, boomT = 0, overT = 0, warnT = 0, baseSmokeT = 0;
+let playT = 0, noAmmoT = 0, readyT = 0, lastCount = 0;
+let enemies = [], interceptors = [], particles = [], explosions = [], floaters = [], spawnQueue = [];
+const mouse = { x: -99, y: -99, valid: false };
+let hover = null;                  // blip under the cursor on the radar
+
+// Radar scan state
+let prog = 0;                      // sweep progress 0..1 (left horizon -> right horizon)
+let lineA = Math.PI;               // displayed sweep line angle (PI = left, 0 = right)
+let dwell = null;                  // { target, t, tick } while the scan is locking a target
+
+const launchers = LAUNCHER_OFFSETS.map(d => {
+  const x = BX + d, dir = d < 0 ? -1 : 1;     // dir = side of the base; the cab faces outward
+  return { x, dir, px: x - dir * 3, ammo: MAX_AMMO, reload: 0, cool: 0, recoil: 0, ready: 0,
+           rest: dir < 0 ? 2.0 : Math.PI - 2.0, aim: dir < 0 ? 2.0 : Math.PI - 2.0 };
+});
+
+function resetGame() {
+  score = 0; health = 100; newBest = false;
+  spawnT = 2; shake = 0; flash = 0; baseHitT = 0; playT = 0; warnT = 0; noAmmoT = 0;
+  enemies = []; interceptors = []; particles = []; explosions = []; floaters = []; spawnQueue = [];
+  dwell = null; prog = 0; lineA = Math.PI;
+  launchers.forEach(L => { L.ammo = MAX_AMMO; L.reload = 0; L.cool = 0; L.recoil = 0; L.ready = 0; L.aim = L.rest; });
+}
+
+// Start / restart: a short GET READY countdown gives players a breather first
+function startGame() {
+  resetGame();
+  mode = 'ready'; readyT = 3.0; lastCount = 0;
+  Sound.start();
+}
+
+const totalAmmo = () => launchers.reduce((s, L) => s + L.ammo, 0);
+const isReady = L => L.ammo > 0 && L.cool <= 0;
+
+/* ---------------------------------------------------------------------
+ *  Difficulty: slow, capped ramp so ammo never runs permanently dry
+ * ------------------------------------------------------------------- */
+function difficulty() {
+  const s = score;
+  return {
+    interval: clamp(5.2 - s * 0.07, 2.6, 5.2),          // seconds between waves (before jitter)
+    waveMax:  Math.min(1 + Math.floor(s / 14), 3),       // never more than 3 per wave
+    maxAlive: Math.min(2 + Math.floor(s / 8), 6),        // cap on simultaneous missiles
+    speed:    Math.min(85 + s * 0.9, 120),               // px/s
+    fastChance: s < 12 ? 0 : Math.min((s - 12) * 0.01, 0.25)
+  };
+}
+
+const bearing = o => clamp(Math.atan2(GROUND_Y - o.y, o.x - BX), 0, Math.PI);   // 0 = right, PI = left
+
+function spawnWave() {
+  const d = difficulty();
+  const room = d.maxAlive - enemies.length - spawnQueue.length;
+  if (room <= 0) { spawnT = 0.8; return; }
+
+  // Ammo-aware throttle: never flood the player while launchers are dry
+  const unengaged = enemies.filter(e => !e.locked).length + spawnQueue.length;
+  const handle = totalAmmo() + 1 - unengaged;
+  if (handle <= 0) { spawnT = 1.0; return; }
+
+  let n = 1;
+  for (let k = 1; k < d.waveMax; k++) if (Math.random() < 0.4) n++;
+  n = Math.min(n, room, handle);
+
+  // Missiles enter exactly at the rim of the radar, on a shallow bearing over the right-hand sky, so
+  // they sweep across the whole sky toward the base. Wave members trickle in one after another.
+  const th0 = rnd(0.45, 1.0);
+  for (let i = 0; i < n; i++) {
+    spawnQueue.push({ delay: i * rnd(0.9, 1.5), th: clamp(th0 + (i ? rnd(-0.15, 0.15) : 0), 0.42, 1.2) });
+  }
+  spawnT = Math.max(1.6, d.interval * rnd(0.7, 1.3));
+}
+
+function createEnemy(th) {
+  const d = difficulty();
+  const x = BX + Math.cos(th) * RANGE, y = GROUND_Y - Math.sin(th) * RANGE;   // distance == RANGE
+  const fast = Math.random() < d.fastChance;
+  const speed = fast ? Math.min(d.speed * 1.45, 150) : d.speed * rnd(0.92, 1.1);
+  const tx = BASE_X + rnd(-BASE_SPREAD, BASE_SPREAD);     // they are aiming at the base, not at you
+  const ang = Math.atan2(GROUND_Y - y, tx - x);
+  enemies.push({
+    x, y, vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed, ang,
+    fast, dmg: fast ? 14 : 20, alive: true, locked: false, wasLocked: false, lockT: 0, breached: false,
+    ping: -999, smokeT: rnd(0, 0.05)
+  });
+}
+
+/* ---------------------------------------------------------------------
+ *  Particles, explosions, floating text
+ * ------------------------------------------------------------------- */
+// tint 0 = enemy trail, 1 = interceptor trail, 2 = dark explosion smoke
+function addSmoke(x, y, tint) {
+  if (particles.length > 900) return;
+  const big = tint === 2;
+  const life = big ? rnd(0.9, 1.6) : rnd(0.5, 0.95);
+  particles.push({
+    kind: 0, tint, x: x + rnd(-1, 1), y: y + rnd(-1, 1),
+    vx: rnd(-5, 5) + (big ? rnd(-8, 8) : 0), vy: big ? -rnd(8, 22) : -rnd(2, 8), life, max: life
+  });
+}
+
+function edgeSmoke() {
+  if (particles.length > 900) return;
+  const life = rnd(1.0, 1.8);
+  particles.push({ kind: 0, tint: 2, x: rnd(0, 12), y: GROUND_Y - rnd(0, 8), vx: rnd(2, 12), vy: -rnd(10, 26), life, max: life });
+}
+
+function burst(x, y, n, speed, kind, cols) {
+  for (let i = 0; i < n; i++) {
+    if (particles.length > 900) return;
+    const a = rnd(0, TAU), v = rnd(0.25, 1) * speed, life = rnd(0.4, 1.0);
+    particles.push({
+      kind: kind || 1, x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - speed * 0.3,
+      life, max: life, grav: kind === 2 ? 320 : 150, big: Math.random() < 0.4,
+      col: cols ? cols[rndi(0, cols.length - 1)] : null
+    });
+  }
+}
+
+const DEBRIS_COLS = ['#8a6a4a', '#5a4a3a', COL.red, COL.orange, COL.dark, '#b9a070'];
+
+function explode(x, y, maxR, sparks, ground) {
+  explosions.push({ x, y, maxR, t: 0, dur: 0.5, ground: !!ground });
+  burst(x, y, sparks === undefined ? 14 : sparks, maxR * 5);
+  for (let i = 0; i < (ground ? 8 : 3); i++) addSmoke(x + rnd(-maxR, maxR) * 0.6, y + rnd(-maxR, 0) * 0.5, 2);
+  if (ground) burst(x, y, 16, 130, 2, DEBRIS_COLS);       // chunks of ground thrown into the air
+}
+
+function floater(x, y, str, color) { floaters.push({ x, y, str, color, life: 0.9 }); }
+
+const SMOKE_COLS = [['#8d9aa2', '#c9d3d8', '#ffffff'], ['#7fb7c9', '#bfeaf5', '#ffffff'], ['#4a3a55', '#6d6275', '#9a92a0']];
+
+// Screen feedback scales down when the event happens off-screen
+function feedback(x, y, shk, fl) {
+  const vis = x > -10 && x < W + 10 && y > -10 && y < H;
+  shake = Math.max(shake, vis ? shk : shk * 0.3);
+  if (vis && fl > 0) { flash = Math.max(flash, fl); flashCol = '#ffffff'; }
+}
+
+/* ---------------------------------------------------------------------
+ *  Combat logic
+ * ------------------------------------------------------------------- */
+function findNearest(x, y, pred) {
+  let best = null, bd = 1e9;
+  for (const e of enemies) {
+    if (!e.alive || (pred && !pred(e))) continue;
+    const d = Math.hypot(e.x - x, e.y - y);
+    if (d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+
+// World -> radar scope position (clamped inside the half disc)
+function radarXY(o) {
+  let dx = (o.x - BX) * RS, dy = Math.max(0, (GROUND_Y - o.y) * RS);
+  const d = Math.hypot(dx, dy), lim = RR - 1;
+  if (d > lim) { dx *= lim / d; dy *= lim / d; }
+  return { x: RX + dx, y: RY - dy };
+}
+
+// Brightness of a blip: lights up when swept, then fades until the next pass.
+// Missiles already visible on the main screen keep a dim "visual contact" blip.
+function blipBright(e) {
+  let b = e.ping < -100 ? 0 : Math.max(0, 1 - (gt - e.ping) / BLIP_FADE);
+  if (onScreen(e)) b = Math.max(b, 0.35);
+  return b;
+}
+
+function inRadar(p) { return Math.hypot(p.x - RX, p.y - RY) <= RR + 6 && p.y <= RY + 4; }
+
+function findBlip(p) {
+  let best = null, bs = 1e9;
+  for (const e of enemies) {
+    if (!e.alive || blipBright(e) < 0.04) continue;
+    const q = radarXY(e);
+    const d = Math.hypot(q.x - p.x, q.y - p.y);
+    if (d > LOCK_R) continue;
+    const s = d + (e.locked ? LOCK_R : 0);               // prefer targets nobody is chasing yet
+    if (s < bs) { bs = s; best = e; }
+  }
+  return best;
+}
+
+// Closest launcher (to the target) that has ammo and is not mid-cycle
+function pickLauncher(t) {
+  let best = null, bd = 1e9;
+  for (const L of launchers) {
+    if (!isReady(L)) continue;
+    const d = Math.hypot(L.px - t.x, VEH_Y - t.y);
+    if (d < bd) { bd = d; best = L; }
+  }
+  return best;
+}
+
+function tryLock(p) {
+  if (dwell) { floater(p.x, p.y - 8, 'BUSY', '#ffb12a'); return; }
+  const t = findBlip(p);
+  if (!t) { floater(p.x, p.y - 8, 'NO BLIP', '#d9dde0'); return; }
+  if (t.locked) { floater(p.x, p.y - 8, 'TRACKING', COL.yellow); return; }
+  if (!launchers.some(isReady)) {
+    Sound.dry(); noAmmoT = 0.5;
+    floater(p.x, p.y - 8, launchers.some(L => L.ammo > 0) ? 'RELOADING' : 'NO AMMO', '#ff6b5a');
+    return;
+  }
+  // Start the dwell: the scan fixes on this target and every other blip goes blind
+  dwell = { target: t, t: 0, tick: 0 };
+  Sound.acquire();
+}
+
+function cancelDwell() { dwell = null; }
+
+function completeDwell() {
+  const t = dwell.target;
+  cancelDwell();
+  const L = pickLauncher(t);
+  if (!L) {
+    Sound.dry(); noAmmoT = 0.5;
+    floater(RX, RY - 30, 'NO AMMO', '#ff6b5a');
+    return;
+  }
+  fireInterceptor(L, t);
+}
+
+function fireInterceptor(L, t) {
+  L.ammo--; L.cool = COOLDOWN; L.recoil = 1;
+  t.locked = true; t.wasLocked = true; t.lockT = 0;
+  const py = VEH_Y - 13;
+  interceptors.push({
+    x: L.px + Math.cos(L.aim) * 13, y: py - Math.sin(L.aim) * 13,
+    ang: -L.aim, speed: INT_START, target: t, life: 7, smokeT: 0
+  });
+  Sound.lock(); Sound.launch();
+}
+
+function killEnemy(e) {
+  e.alive = false;
+  score++;
+  burst(e.x, e.y, 10, 80);
+  floater(clamp(e.x, 12, W - 12), clamp(e.y - 8, 12, GROUND_Y - 10), '+1', COL.yellow);
+  if (score % 10 === 0 && health < 100) {             // small repair reward every 10 kills
+    health = Math.min(100, health + 5);
+    floater(48, GROUND_Y - 80, 'BASE REPAIRED +5', '#9bff7a');
+    Sound.repair();
+  }
+}
+
+function detonate(i) {
+  i.dead = true;
+  explode(i.x, i.y, BLAST_R, 14);
+  feedback(i.x, i.y, 4, 0.18);
+  Sound.explode();
+  for (const e of enemies) {
+    if (e.alive && Math.hypot(e.x - i.x, e.y - i.y) <= BLAST_R) killEnemy(e);
+  }
+}
+
+function impact(e) {
+  e.alive = false;
+  health -= e.dmg;
+  // The base is off-screen to the left, so its blast flares up on the left horizon
+  explode(6, GROUND_Y - 4, 30, 34, true);
+  floater(46, GROUND_Y - 64, 'BASE HIT!', COL.red);
+  shake = 13; flash = 0.65; flashCol = '#ff5a3c'; baseHitT = 0.45;
+  Sound.baseHit();
+  if (health <= 0) { health = 0; baseDestroyed(); }
+}
+
+function baseDestroyed() {
+  mode = 'dying'; dyingT = 0; boomT = 0;
+  cancelDwell();
+  for (const e of enemies) if (e.alive) { e.alive = false; explode(e.x, e.y, 14, 10); }
+  for (const i of interceptors) { i.dead = true; explode(i.x, i.y, 10, 6); }
+  newBest = score > hi;
+  if (newBest) { hi = score; store('forestSentryHigh', hi); }
+  shake = 18; flash = 1; flashCol = '#ffffff';
+  Sound.baseHit();
+}
+
+/* ---------------------------------------------------------------------
+ *  Update
+ * ------------------------------------------------------------------- */
+function update(dt) {
+  gt += dt;
+  for (const c of clouds) { c.x += c.sp * dt; if (c.x > W + 10) c.x = -70; }
+  for (const b of birds) { b.x += b.sp * dt; if (b.x > W + 8) b.x = -8; else if (b.x < -8) b.x = W + 8; }
+
+  shake = Math.max(0, shake - dt * 30);
+  flash = Math.max(0, flash - dt * 2.5);
+  baseHitT = Math.max(0, baseHitT - dt);
+  noAmmoT = Math.max(0, noAmmoT - dt);
+
+  if (mode === 'ready') updateReady(dt);
+  else if (mode === 'play') updatePlay(dt);
+  else if (mode === 'dying') updateDying(dt);
+  else if (mode === 'over') overT += dt;
+
+  updateLaunchers(dt);
+
+  // Damage to the off-screen base shows as a smoke plume on the left horizon
+  if ((mode === 'play' || mode === 'dying' || mode === 'over') && health < 55) {
+    baseSmokeT -= dt;
+    if (baseSmokeT <= 0) {
+      edgeSmoke(); if (health < 30) edgeSmoke();
+      baseSmokeT = (mode === 'play' && health >= 30) ? 0.16 : 0.07;
+    }
+  }
+
+  for (const p of particles) {
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.grav) p.vy += p.grav * dt;
+    if (p.kind === 1) { const k = Math.max(0, 1 - 1.5 * dt); p.vx *= k; }
+    if (p.kind === 2 && p.y > GROUND_Y + 2) p.life = 0;          // debris lands
+    if (p.kind === 1 && p.y > GROUND_Y + 2) p.life = 0;
+  }
+  particles = particles.filter(p => p.life > 0);
+  for (const e of explosions) e.t += dt;
+  explosions = explosions.filter(e => e.t < e.dur);
+  for (const f of floaters) { f.life -= dt; f.y -= 12 * dt; }
+  floaters = floaters.filter(f => f.life > 0);
+}
+
+// Launcher reload timers, cooldowns and rail aiming
+function updateLaunchers(dt) {
+  const live = mode === 'play' || mode === 'ready';
+  for (const L of launchers) {
+    if (live) {
+      L.cool = Math.max(0, L.cool - dt);
+      if (L.ammo < MAX_AMMO) {
+        L.reload += dt;
+        if (L.reload >= RELOAD_TIME) { L.ammo++; L.reload = 0; L.ready = 0.35; Sound.reload(); }
+      } else L.reload = 0;
+    }
+    L.recoil = Math.max(0, L.recoil - dt * 4);
+    L.ready = Math.max(0, L.ready - dt);
+
+    // Rails slave to the locking target, otherwise to the nearest threat
+    let target = dwell && dwell.target.alive ? dwell.target : null;
+    if (!target && mode === 'play') target = findNearest(L.px, VEH_Y - 13);
+    const want = target ? clamp(Math.atan2(VEH_Y - 13 - target.y, target.x - L.px), 0.25, Math.PI - 0.25) : L.rest;
+    L.aim += (want - L.aim) * Math.min(1, dt * 7);
+  }
+}
+
+function updateReady(dt) {
+  readyT -= dt;
+  const c = Math.ceil(readyT);
+  if (c !== lastCount && c > 0) { lastCount = c; Sound.beep(440 + (3 - c) * 110); }
+  updateRadar(dt);
+  if (readyT <= 0) { mode = 'play'; spawnT = 2.2; Sound.beep(1047); }
+}
+
+function updatePlay(dt) {
+  playT += dt;
+
+  // Spawning
+  spawnT -= dt;
+  if (spawnT <= 0) spawnWave();
+  for (const q of spawnQueue) { q.delay -= dt; if (q.delay <= 0) { createEnemy(q.th); q.done = true; } }
+  spawnQueue = spawnQueue.filter(q => !q.done);
+
+  // Refresh lock flags from the interceptors that are actually chasing
+  for (const e of enemies) e.locked = false;
+  for (const i of interceptors) if (i.target && i.target.alive) i.target.locked = true;
+  for (const e of enemies) {
+    if (e.locked && !e.wasLocked) e.lockT = 0;
+    e.wasLocked = e.locked;
+    if (e.locked) e.lockT += dt;
+  }
+
+  // Enemy missiles
+  for (const e of enemies) {
+    if (!e.alive) continue;
+    e.x += e.vx * dt; e.y += e.vy * dt;
+    e.smokeT -= dt;
+    if (e.smokeT <= 0) { addSmoke(e.x - Math.cos(e.ang) * 6, e.y - Math.sin(e.ang) * 6, 0); e.smokeT = 0.045; }
+    if (!e.breached && e.x < 0) {                      // slipped past the air-defence line
+      e.breached = true;
+      floater(34, clamp(e.y, 24, GROUND_Y - 24), 'BREACH!', COL.red);
+      Sound.warn();
+    }
+    if (e.y >= GROUND_Y - 1) {
+      impact(e);
+      if (mode !== 'play') return;
+    }
+  }
+
+  // Guided interceptors
+  for (const i of interceptors) {
+    if (i.dead) continue;
+    if (!i.target || !i.target.alive) {                // target gone: grab another threat
+      const t = findNearest(i.x, i.y, e => !e.locked) || findNearest(i.x, i.y);
+      if (t) { i.target = t; t.locked = true; }
+      else { detonate(i); continue; }
+    }
+    const t = i.target;
+    const want = Math.atan2(t.y - i.y, t.x - i.x);
+    const maxTurn = INT_TURN * dt;
+    i.ang += clamp(angDiff(want, i.ang), -maxTurn, maxTurn);
+    i.speed = Math.min(INT_MAX, i.speed + INT_ACC * dt);
+    i.x += Math.cos(i.ang) * i.speed * dt;
+    i.y += Math.sin(i.ang) * i.speed * dt;
+    i.life -= dt;
+    i.smokeT -= dt;
+    if (i.smokeT <= 0) { addSmoke(i.x - Math.cos(i.ang) * 5, i.y - Math.sin(i.ang) * 5, 1); i.smokeT = 0.035; }
+
+    // Proximity fuse: explode when ANY enemy is close enough
+    const reach = Math.max(FUSE_R, i.speed * dt);
+    let fuse = i.life <= 0 || i.y > GROUND_Y - 3 || Math.hypot(i.x - BX, i.y - GROUND_Y) > RANGE;   // same range as the radar
+    for (const e of enemies) if (e.alive && Math.hypot(e.x - i.x, e.y - i.y) < reach) { fuse = true; break; }
+    if (fuse) detonate(i);
+  }
+  interceptors = interceptors.filter(i => !i.dead);
+  enemies = enemies.filter(e => e.alive);
+
+  updateRadar(dt);
+
+  // Low-health alarm
+  if (health <= 25) {
+    warnT -= dt;
+    if (warnT <= 0) { Sound.warn(); warnT = 1.2; }
+  }
+}
+
+function updateDying(dt) {
+  dyingT += dt;
+  boomT -= dt;
+  if (boomT <= 0) {
+    explode(rnd(0, 30), GROUND_Y - rnd(0, 36), rnd(14, 28), 14, Math.random() < 0.5);
+    if (Math.random() < 0.6) Sound.explode();
+    shake = Math.max(shake, 7);
+    boomT = 0.12;
+  }
+  if (dyingT > 1.9) { mode = 'over'; overT = 0; Sound.gameOver(); }
+}
+
+/* ---------------------------------------------------------------------
+ *  Radar scan: sweep, blip pings and the lock-on dwell
+ * ------------------------------------------------------------------- */
+function updateRadar(dt) {
+  let wrapped = false, pinged = false;
+
+  if (dwell) {
+    const t = dwell.target;
+    if (!t.alive) cancelDwell();
+    else {
+      dwell.t += dt;
+      t.ping = gt;                                        // the target stays brightly tracked
+      dwell.tick -= dt;
+      if (dwell.tick <= 0) { Sound.tick(500 + dwell.t / DWELL * 900); dwell.tick = 0.11; }
+      if (dwell.t >= DWELL) completeDwell();
+    }
+  }
+
+  // While dwelling the sweep is frozen: nothing else is illuminated (blind spot)
+  if (!dwell) {
+    const p0 = prog;
+    prog += dt / SWEEP_PERIOD;
+    if (prog >= 1) { prog -= 1; wrapped = true; }
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      const q = (Math.PI - bearing(e)) / Math.PI;
+      const crossed = wrapped ? (q > p0 || q <= prog) : (q > p0 && q <= prog);
+      if (crossed) { e.ping = gt; pinged = true; }
+    }
+  }
+
+  const desired = dwell ? bearing(dwell.target) : Math.PI - prog * Math.PI;
+  if (wrapped) lineA = Math.PI;
+  else lineA += clamp(desired - lineA, -14 * dt, 14 * dt);
+  if (pinged && mode === 'play') Sound.ping();
+}
+
+/* ---------------------------------------------------------------------
+ *  Drawing: vehicles and the base
+ * ------------------------------------------------------------------- */
+function drawMissile(x, y, ang, cols, spacing, fire) {
+  const c = Math.cos(ang), s = Math.sin(ang), len = cols.length;
+  const pts = [];
+  for (let k = 0; k < len; k++) pts.push([Math.round(x - c * k * spacing), Math.round(y - s * k * spacing)]);
+  g.fillStyle = COL.dark;                              // dark outline, Flappy-style
+  for (const p of pts) g.fillRect(p[0] - 2, p[1] - 2, 4, 4);
+  if (fire) {                                          // flickering exhaust flame
+    const fx = Math.round(x - c * (len * spacing + 1)), fy = Math.round(y - s * (len * spacing + 1));
+    g.fillStyle = (Math.floor(gt * 30) % 2) ? COL.yellow : COL.orange;
+    g.fillRect(fx - 1, fy - 1, 2, 2);
+  }
+  for (let k = len - 1; k >= 0; k--) { g.fillStyle = cols[k]; g.fillRect(pts[k][0] - 1, pts[k][1] - 1, 2, 2); }
+}
+
+const ENEMY_COLS = ['#e8412c', '#e9edee', '#e8412c', '#e9edee'];
+const FAST_COLS  = ['#ff7a1a', '#ffd23f', '#ffd23f', '#ff7a1a', '#ffd23f'];
+const INTERCEPTOR_COLS = ['#ffffff', '#5ee0ff', '#5ee0ff'];
+
+function wheel(x, by) {
+  fillCircle(x, by - 3, 3, COL.dark);
+  fillCircle(x, by - 3, 1, '#8a949a');
+}
+
+function drawWreck(x, w) {
+  const by = VEH_Y;
+  rect(x - w / 2, by - 8, w, 6, COL.dark);
+  rect(x - w / 2 + 1, by - 7, w - 2, 3, '#4a3a55');
+  rect(x - w / 2 + 3, by - 11, w / 3, 3, COL.dark);
+  wheel(x - w / 2 + 4, by); wheel(x + w / 2 - 4, by);
+  const f = Math.floor(gt * 12 + x) % 3;
+  rect(x - 3 + f, by - 14 - f, 3, 3 + f, COL.red);
+  rect(x - 2 + f, by - 15 - f, 2, 2 + f, COL.orange);
+}
+
+function drawLauncher(L, ruined) {
+  const x = Math.round(L.x);
+  if (ruined) { drawWreck(x, 22); return; }
+  const by = VEH_Y + (L.recoil > 0.5 ? 1 : 0), dir = L.dir, px = L.px, py = by - 13;
+  // Chassis
+  rect(x - 12, by - 9, 24, 5, COL.outline);
+  rect(x - 11, by - 8, 22, 3, '#5a7a2e');
+  rect(x - 11, by - 8, 22, 1, '#7ba03f');
+  // Cab on the outer end
+  const cab = dir < 0 ? x - 12 : x + 5;
+  rect(cab, by - 16, 8, 8, COL.outline);
+  rect(cab + 1, by - 15, 6, 6, '#5a7a2e');
+  rect(dir < 0 ? cab + 1 : cab + 4, by - 14, 3, 3, '#bfeaf5');
+  // Wheels
+  wheel(x - 8, by); wheel(x, by); wheel(x + 8, by);
+  // Launch pad and pivot
+  rect(px - 5, by - 12, 10, 3, COL.outline);
+  rect(px - 4, by - 11, 8, 2, '#3d5220');
+  // Rail with the loaded round
+  const c = Math.cos(L.aim), s = Math.sin(L.aim), len = Math.round(12 - L.recoil * 3);
+  g.fillStyle = COL.dark;
+  for (let k = 0; k <= len; k++) g.fillRect(Math.round(px + c * k) - 2, Math.round(py - s * k) - 2, 4, 4);
+  for (let k = 0; k <= len; k++) {
+    g.fillStyle = L.ammo > 0 ? (k >= len - 1 ? COL.cyan : '#e9edee') : '#59636b';
+    g.fillRect(Math.round(px + c * k) - 1, Math.round(py - s * k) - 1, 2, 2);
+  }
+  rect(px - 1, py - 1, 3, 3, '#d9dde0');
+  // Status light on the cab roof: green = ready, amber = cycling, red = empty
+  const led = L.ready > 0 ? '#ffffff'
+    : L.ammo <= 0 ? ((noAmmoT > 0 && Math.floor(gt * 14) % 2) ? '#ffffff' : '#ff4a3a')
+    : L.cool > 0 ? '#ffb12a' : '#7dff7d';
+  rect(cab + 3, by - 19, 2, 2, led);
+}
+
+// Ammo pips and reload bar painted on the sand under each launcher
+function drawLauncherHUD(L) {
+  const x = Math.round(L.x), y = VEH_Y + 9;
+  rect(x - 8, y, 17, 10, COL.dark);
+  for (let k = 0; k < MAX_AMMO; k++) {
+    rect(x - 7 + k * 5, y + 1, 4, 4, k < L.ammo ? '#7dff7d' : '#4a3a55');
+  }
+  rect(x - 7, y + 6, 15, 3, '#4a3a55');
+  if (L.ammo < MAX_AMMO) rect(x - 7, y + 6, Math.round(15 * L.reload / RELOAD_TIME), 3, COL.orange);
+  else rect(x - 7, y + 6, 15, 3, '#2f6b3a');
+  if (L.cool > 0) rect(x - 7, y + 6, Math.round(15 * (1 - L.cool / COOLDOWN)), 1, '#ffffff');
+}
+
+function drawStation(ruined) {
+  const x = BX, by = VEH_Y;
+  if (ruined) { drawWreck(x - 8, 34); return; }
+  // Chassis and wheels
+  rect(x - 20, by - 9, 40, 5, COL.outline);
+  rect(x - 19, by - 8, 38, 3, '#5f6b73');
+  [-14, -5, 5, 14].forEach(d => wheel(x + d, by));
+  rect(x - 22, by - 5, 3, 3, '#d9dde0'); rect(x + 19, by - 5, 3, 3, '#d9dde0');     // stabiliser pads
+  // Equipment box
+  rect(x - 18, by - 27, 28, 19, COL.outline);
+  rect(x - 17, by - 26, 26, 17, '#8a949a');
+  rect(x - 17, by - 26, 26, 2, '#c0c8cc');
+  rect(x - 14, by - 21, 8, 6, COL.outline); rect(x - 13, by - 20, 6, 4, '#2f6b3a');
+  rect(x - 3, by - 21, 8, 6, COL.outline);  rect(x - 2, by - 20, 6, 4, '#7ec8e3');
+  rect(x - 17, by - 12, 26, 2, '#6b757c');
+  // Cab
+  rect(x + 10, by - 19, 11, 11, COL.outline);
+  rect(x + 11, by - 18, 9, 9, '#6b7f8a');
+  rect(x + 15, by - 17, 4, 4, '#bfeaf5');
+  // Mast and rotating dish: the dish faces wherever the scope is looking
+  const mx = x - 4, my = by - 39;
+  rect(mx - 1, my, 3, 13, COL.outline);
+  rect(mx, my + 1, 1, 12, '#d9dde0');
+  const a = lineA, fx = Math.cos(a), fy = -Math.sin(a), qx = -fy, qy = fx;     // facing / perpendicular
+  g.fillStyle = COL.dark;
+  for (let k = -7; k <= 7; k++) {
+    const cx = mx + qx * k + fx * (k * k / 18), cy = my + qy * k + fy * (k * k / 18);
+    g.fillRect(Math.round(cx) - 2, Math.round(cy) - 2, 4, 4);
+  }
+  for (let k = -7; k <= 7; k++) {
+    const cx = mx + qx * k + fx * (k * k / 18), cy = my + qy * k + fy * (k * k / 18);
+    g.fillStyle = '#e6e9ea';
+    g.fillRect(Math.round(cx) - 1, Math.round(cy) - 1, 2, 2);
+  }
+  pline(mx, my, mx + fx * 6, my + fy * 6, COL.dark);
+  rect(mx + fx * 6 - 1, my + fy * 6 - 1, 3, 3, COL.yellow);
+  rect(mx - 1, my - 1, 3, 3, '#ffffff');
+  rect(mx, my - 3, 1, 1, (Math.floor(gt * 2) % 2) ? COL.red : '#7a2a24');
+}
+
+// The base itself is off-screen; when it burns, a flickering glow bleeds in from the left edge
+function drawBaseGlow() {
+  if (health >= 45 && mode !== 'dying' && mode !== 'over') return;
+  const k = 0.7 + 0.3 * Math.sin(gt * 9);
+  const str = (mode === 'dying' || mode === 'over') ? 1 : clamp((45 - health) / 45, 0.2, 1);
+  for (let i = 0; i < 5; i++) {
+    g.globalAlpha = str * (0.34 - i * 0.06) * k;
+    rect(i * 4, GROUND_Y - 50, 4, 50, '#ff8a3a');
+  }
+  g.globalAlpha = 1;
+}
+
+function drawParticle(p) {
+  const r = p.life / p.max;
+  if (p.kind === 0) {
+    const pal = SMOKE_COLS[p.tint];
+    g.fillStyle = r > 0.66 ? pal[2] : r > 0.33 ? pal[1] : pal[0];
+    let s = r > 0.5 ? 2 : 1;
+    if (p.tint === 2) s = r > 0.66 ? 3 : r > 0.33 ? 4 : 3;
+    g.fillRect(Math.round(p.x), Math.round(p.y), s, s);
+  } else if (p.kind === 1) {
+    g.fillStyle = r > 0.75 ? '#ffffff' : r > 0.5 ? COL.yellow : r > 0.25 ? COL.orange : COL.red;
+    const s = p.big && r > 0.4 ? 2 : 1;
+    g.fillRect(Math.round(p.x), Math.round(p.y), s, s);
+  } else {
+    g.fillStyle = p.col;
+    g.fillRect(Math.round(p.x), Math.round(p.y), p.big ? 2 : 1, p.big ? 2 : 1);
+  }
+}
+
+function drawExplosion(e) {
+  const p = e.t / e.dur;
+  const r = Math.round(e.maxR * (1 - (1 - p) * (1 - p)));
+  if (e.ground) { g.save(); g.beginPath(); g.rect(0, 0, W, GROUND_Y + 3); g.clip(); }   // blasts don't dig into the sand
+  if (p < 0.7) {
+    fillCircle(e.x, e.y, r, COL.red);
+    fillCircle(e.x, e.y, r * 0.8, COL.orange);
+    fillCircle(e.x, e.y, r * 0.55, COL.yellow);
+    if (p < 0.3) fillCircle(e.x, e.y, r * 0.28, '#ffffff');
+  } else {
+    arc(e.x, e.y, r, '#c9d3d8', false, 0, TAU);
+    arc(e.x, e.y, r - 1, '#8d9aa2', false, 0, TAU);
+  }
+  if (e.ground) g.restore();
+}
+
+function drawEdgeMarker(e, color) {
+  const x = clamp(e.x, 8, W - 8), y = clamp(e.y, 8, GROUND_Y - 8);
+  if (Math.floor(gt * 6) % 2) reticle(x, y, 4, 2, color);
+}
+
+function drawWorld() {
+  g.drawImage(skyCanvas, 0, 0);
+  g.globalAlpha = 0.6;
+  for (const c of clouds) g.drawImage(c.s, Math.round(c.x), Math.round(c.y));
+  g.globalAlpha = 1;
+  for (const b of birds) {                               // two-frame flapping birds
+    const x = Math.round(b.x), y = Math.round(b.y);
+    g.fillStyle = '#3b3050';
+    if (Math.sin(gt * 9 + b.ph) > 0) { g.fillRect(x - 2, y, 2, 1); g.fillRect(x, y + 1, 1, 1); g.fillRect(x + 1, y, 2, 1); }
+    else { g.fillRect(x - 2, y + 1, 2, 1); g.fillRect(x, y, 1, 1); g.fillRect(x + 1, y + 1, 2, 1); }
+  }
+  g.drawImage(fgCanvas, 0, 0);
+
+  drawBaseGlow();
+  drawStation(false);
+  launchers.forEach(L => drawLauncher(L, false));
+  launchers.forEach(drawLauncherHUD);
+
+
+
+  for (const p of particles) if (p.kind === 0) drawParticle(p);
+
+  for (const e of enemies) {
+    if (e.alive) drawMissile(e.x, e.y, e.ang, e.fast ? FAST_COLS : ENEMY_COLS, e.fast ? 1.6 : 1.5, true);
+  }
+  for (const i of interceptors) drawMissile(i.x, i.y, i.ang, INTERCEPTOR_COLS, 1.4, true);
+
+  // Dashed lead lines: interceptor -> locked target (marching dashes)
+  const off = Math.floor(gt * 24);
+  for (const i of interceptors) {
+    if (i.target && i.target.alive) pline(i.x, i.y, i.target.x, i.target.y, '#ffffff', 2, 5, 5 - (off % 5));
+  }
+
+  explosions.forEach(drawExplosion);
+  for (const p of particles) if (p.kind !== 0) drawParticle(p);
+
+  // Lock-on reticles on engaged targets
+  for (const e of enemies) {
+    if (!e.alive || !e.locked) continue;
+    if (!onScreen(e)) { drawEdgeMarker(e, '#ffec47'); continue; }
+    const grow = Math.max(0, 0.3 - e.lockT) / 0.3 * 12;
+    const flicker = e.lockT < 0.4 && Math.floor(e.lockT * 25) % 2 === 0;
+    reticle(e.x, e.y, 8 + Math.round(grow), 3, flicker ? '#ffffff' : '#ffec47');
+  }
+  // Big blinking bracket on the target the scan is currently locking
+  if (dwell && dwell.target.alive) {
+    const t = dwell.target, k = dwell.t / DWELL;
+    const col = Math.floor(gt * 14) % 2 ? '#ffffff' : '#ffb12a';
+    if (onScreen(t)) reticle(t.x, t.y, 9 + Math.round((1 - k) * 16), 4, col);
+    else drawEdgeMarker(t, col);
+  }
+}
+
+/* ---------------------------------------------------------------------
+ *  Drawing: radar, HUD and screens
+ * ------------------------------------------------------------------- */
+function drawRadar() {
+  const P = PANEL;
+  // Bezel
+  rect(P.x, P.y, P.w, P.h, COL.outline);
+  rect(P.x + 1, P.y + 1, P.w - 2, P.h - 2, '#7b858b');
+  rect(P.x + 3, P.y + 3, P.w - 6, P.h - 6, '#3a4046');
+  // Screen (slightly see-through so missiles behind it stay faintly visible)
+  g.globalAlpha = 0.9; halfDisc(RX, RY, RR, '#021208'); g.globalAlpha = 1;
+  rect(P.x + 3, RY + 1, P.w - 6, 12, '#031a0a');
+
+  const dead = mode === 'dying';
+
+  // Grid: range arcs, bearing spokes, horizon
+  const grid = '#0b4a1f';
+  arc(RX, RY, RR / 3, grid); arc(RX, RY, RR * 2 / 3, grid); arc(RX, RY, RR - 1, '#127a32');
+  for (const a of [Math.PI / 4, Math.PI / 2, Math.PI * 3 / 4]) {
+    pline(RX, RY, RX + Math.cos(a) * (RR - 2), RY - Math.sin(a) * (RR - 2), grid);
+  }
+  pline(RX - RR + 1, RY, RX + RR - 1, RY, '#127a32');
+  // Dotted box = the slice of sky the main screen shows. Blips outside it are still lockable.
+  const vx0 = Math.round(RX + (0 - BX) * RS), vx1 = Math.round(RX + (W - BX) * RS), vy0 = Math.round(RY - GROUND_Y * RS);
+  g.fillStyle = 'rgba(255,190,60,0.75)';
+  for (let x = vx0; x <= vx1; x += 2) g.fillRect(x, vy0, 1, 1);
+  for (let y = vy0; y <= RY; y += 2) { g.fillRect(vx0, y, 1, 1); g.fillRect(vx1, y, 1, 1); }
+
+  // The friendly base, shown on the scope just behind (left of) the battery
+  const bmx = Math.round(RX + (BASE_X - BX) * RS);
+  rect(bmx - 2, RY - 3, 5, 3, '#ffb12a'); rect(bmx - 1, RY - 4, 3, 1, '#ffb12a');
+
+  if (dead) {
+    drawNoise(1, null);
+    text('LINK LOST', RX, RY - 30, 1, COL.red, { align: 'center', outline: null });
+  } else {
+    // Sweep: phosphor trail fading behind the leading line (or a tight focus beam while dwelling)
+    if (dwell) {
+      for (let k = 3; k >= 1; k--) {
+        for (const sgn of [-1, 1]) {
+          const a = lineA + sgn * k * 0.025;
+          pline(RX, RY, RX + Math.cos(a) * (RR - 1), RY - Math.sin(a) * (RR - 1), 'rgba(255,190,60,' + (0.16 * (4 - k)).toFixed(2) + ')');
+        }
+      }
+      pline(RX, RY, RX + Math.cos(lineA) * (RR - 1), RY - Math.sin(lineA) * (RR - 1), '#ffd88a');
+      drawNoise(0.5, dwell.target);                        // the rest of the scope is blind
+    } else {
+      for (let k = 24; k >= 1; k--) {
+        const a = lineA + k * 0.028;
+        if (a > Math.PI) continue;
+        pline(RX, RY, RX + Math.cos(a) * (RR - 1), RY - Math.sin(a) * (RR - 1), 'rgba(57,255,106,' + (0.3 * (1 - k / 25)).toFixed(3) + ')');
+      }
+      pline(RX, RY, RX + Math.cos(lineA) * (RR - 1), RY - Math.sin(lineA) * (RR - 1), '#b6ffc8');
+    }
+    rect(RX - 1, RY - 2, 3, 2, '#ffffff');                  // base marker
+
+    // Enemy blips
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      const b = blipBright(e);
+      const q = radarXY(e), qx = Math.round(q.x), qy = Math.round(q.y);
+      if (b >= 0.04) {
+        const col = e.fast ? '255,230,80' : '120,255,150';
+        if (b > 0.7) { g.fillStyle = 'rgba(' + col + ',0.35)'; g.fillRect(qx - 2, qy - 1, 5, 3); g.fillRect(qx - 1, qy - 2, 3, 5); }
+        g.fillStyle = 'rgba(' + col + ',' + clamp(b, 0.15, 1).toFixed(2) + ')';
+        g.fillRect(qx - 1, qy - 1, 2, 2);
+      }
+      if (e.locked) reticle(qx, qy, 4, 2, '#ffec47');
+    }
+    // Interceptors (cyan) and their dashed lead lines
+    const off = Math.floor(gt * 20);
+    for (const i of interceptors) {
+      const q = radarXY(i);
+      if (i.target && i.target.alive) {
+        const t = radarXY(i.target);
+        pline(q.x, q.y, t.x, t.y, 'rgba(190,244,255,0.9)', 2, 4, 4 - (off % 4));
+      }
+      rect(Math.round(q.x), Math.round(q.y), 2, 2, COL.cyan);
+    }
+    // Locking bracket and hover preview
+    if (dwell && dwell.target.alive) {
+      const q = radarXY(dwell.target), k = dwell.t / DWELL;
+      reticle(q.x, q.y, 3 + Math.round((1 - k) * 6), 2, Math.floor(gt * 14) % 2 ? '#ffffff' : '#ffb12a');
+    } else if (hover) {
+      const q = radarXY(hover);
+      reticle(q.x, q.y, 5, 2, 'rgba(255,255,255,0.85)');
+    }
+  }
+
+  // Status strip
+  text('RADAR', P.x + 6, RY + 3, 1, COL.phosphor, { outline: null });
+  if (dead) text('LOST', P.x + P.w - 6, RY + 3, 1, COL.red, { align: 'right', outline: null });
+  else if (dwell) {
+    if (Math.floor(gt * 8) % 2) text('LOCKING', P.x + P.w - 6, RY + 3, 1, '#ffb12a', { align: 'right', outline: null });
+    const bw = P.w - 12;
+    rect(P.x + 6, RY + 9, bw, 3, '#0b4a1f');
+    rect(P.x + 6, RY + 9, Math.round(bw * dwell.t / DWELL), 3, '#ffb12a');
+  } else text('SCAN', P.x + P.w - 6, RY + 3, 1, COL.phosphor, { align: 'right', outline: null });
+}
+
+// Static speckle that fills the scope while the radar is blind
+function drawNoise(amount, except) {
+  const ex = except ? radarXY(except) : null;
+  g.fillStyle = 'rgba(57,255,106,0.4)';
+  for (let n = 0; n < 90 * amount; n++) {
+    const x = rnd(-RR, RR), y = rnd(0, RR);
+    if (Math.hypot(x, y) > RR - 2) continue;
+    if (ex && Math.hypot(RX + x - ex.x, RY - y - ex.y) < 10) continue;
+    g.fillRect(Math.round(RX + x), Math.round(RY - y), 1, 1);
+  }
+}
+
+function drawMute() {
+  const r = MUTE_RECT;
+  rect(r.x, r.y, r.w, r.h, COL.dark);
+  rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, '#4a3a55');
+  const x = r.x + 4, y = r.y + 4, c = '#ffffff';
+  rect(x, y + 3, 3, 4, c); rect(x + 3, y + 2, 1, 6, c); rect(x + 4, y + 1, 1, 8, c); rect(x + 5, y, 1, 10, c);
+  if (Sound.muted) {
+    for (let k = 0; k < 5; k++) { rect(x + 7 + k, y + 2 + k, 1, 1, COL.red); rect(x + 7 + k, y + 6 - k, 1, 1, COL.red); }
+  } else {
+    rect(x + 8, y + 3, 1, 4, c);
+    rect(x + 10, y + 1, 1, 8, c); rect(x + 9, y + 2, 1, 1, c); rect(x + 9, y + 7, 1, 1, c);
+  }
+}
+
+function drawHUD() {
+  text('INTERCEPTED', 8, 6, 1, '#fff6c8');
+  text(pad(score, 4), 8, 14, 3, '#ffffff', { thick: 1, shadow: '#bdb9a0' });
+  text('BEST ' + pad(hi, 4), 8, 34, 1, '#fff6c8');
+
+  const hc = health > 50 ? '#7dff7d' : health > 25 ? COL.yellow : (Math.floor(gt * 6) % 2 ? COL.red : '#ff9a8a');
+  text('BASE', 8, 46, 1, '#fff6c8');
+  bar(30, 45, 72, 7, health / 100, hc);
+
+  text('AMMO ' + pad(totalAmmo(), 2) + '/' + launchers.length * MAX_AMMO, 8, 58, 1, '#fff6c8');
+
+  if (mode === 'play' && playT < 9) {
+    const a = playT > 7.5 ? (9 - playT) / 1.5 : 1;
+    g.globalAlpha = clamp(a, 0, 1);
+    text('CLICK A BLIP ON THE RADAR TO LOCK ON', W / 2, H - 15, 1, '#ffffff', { align: 'center' });
+    g.globalAlpha = 1;
+  }
+}
+
+function overlayDim(a) { g.globalAlpha = a; rect(0, 0, W, H, '#10081a'); g.globalAlpha = 1; }
+
+const inRect = (p, r, m = 0) => p.x >= r.x - m && p.x <= r.x + r.w + m && p.y >= r.y - m && p.y <= r.y + r.h + m;
+
+function drawTitle() {
+  text('FOREST SENTRY', W / 2, 18, 5, '#ffd23f', { align: 'center', thick: 2, shadow: '#e8812c' });
+  text('SIDE-VIEW RADAR DEFENSE', W / 2, 54, 2, '#ffffff', { align: 'center' });
+  text('BEST ' + pad(hi, 4), W / 2, 74, 2, '#fff6c8', { align: 'center' });
+
+  panel(95, 94, 290, 74);
+  const lines = [
+    'ENEMY MISSILES ARE TRYING TO FLY PAST YOU TO HIT YOUR BASE',
+    'THE BASE IS OFF-SCREEN BEHIND YOU - WATCH ITS HEALTH BAR',
+    'THE RADAR AND YOUR INTERCEPTORS SHARE ONE RANGE',
+    'CLICK A BLIP TO LOCK ON - THE SCAN DWELLS ON IT',
+    'AND BLINDS THE REST - CHOOSE WISELY',
+    'EACH LAUNCHER HOLDS 3 ROUNDS - WATCH THE BARS'
+  ];
+  lines.forEach((l, i) => text(l, W / 2, 102 + i * 10, 1, COL.outline, { align: 'center', outline: null }));
+  button(START_BTN, 'START', mouse.valid && inRect(mouse, START_BTN));
+  text('M = MUTE', W / 2, 212, 1, '#ffffff', { align: 'center' });
+}
+
+function drawReady() {
+  const n = Math.ceil(readyT);
+  text('GET READY', W / 2, 90, 4, '#ffffff', { align: 'center', thick: 2 });
+  text(n > 0 ? String(n) : 'GO!', W / 2, 126, 8, COL.yellow, { align: 'center', thick: 2, shadow: '#e8812c' });
+}
+
+function drawGameOver() {
+  overlayDim(0.55);
+  panel(130, 40, 220, 204);
+  text('GAME OVER', W / 2, 54, 4, COL.red, { align: 'center', thick: 1, outline: COL.outline });
+  text('INTERCEPTED', W / 2, 90, 1, COL.outline, { align: 'center', outline: null });
+  text(pad(score, 4), W / 2, 100, 4, COL.outline, { align: 'center', outline: null });
+  text('HIGH SCORE', W / 2, 130, 1, COL.outline, { align: 'center', outline: null });
+  text(pad(hi, 4), W / 2, 140, 3, COL.outline, { align: 'center', outline: null });
+  if (newBest && Math.floor(gt * 3) % 2 === 0) text('NEW BEST!', W / 2, 166, 2, '#e8812c', { align: 'center', outline: null });
+  button(RESTART_BTN, 'RESTART', mouse.valid && inRect(mouse, RESTART_BTN));
+  text('OR PRESS SPACE', W / 2, 232, 1, '#8a7a5a', { align: 'center', outline: null });
+}
+
+function draw() {
+  g = ctx;
+  hover = null;
+  if (mode === 'play' && !dwell && mouse.valid && inRadar(mouse)) hover = findBlip(mouse);
+
+  // World layer (shaken)
+  rect(0, 0, W, H, '#6bc0da');
+  g.save();
+  g.translate(Math.round(rnd(-1, 1) * shake), Math.round(rnd(-1, 1) * shake));
+  drawWorld();
+  g.restore();
+
+  // Full-screen flash
+  if (flash > 0) { g.globalAlpha = Math.min(1, flash); rect(0, 0, W, H, flashCol); g.globalAlpha = 1; }
+
+  // UI layer (steady)
+  if (mode !== 'title') drawHUD();
+  if (mode !== 'title' && mode !== 'over') drawRadar();
+  for (const f of floaters) text(f.str, f.x, f.y, 1, f.color, { align: 'center' });
+  drawMute();
+  if (mode === 'title') drawTitle();
+  if (mode === 'ready') drawReady();
+  if (mode === 'over') drawGameOver();
+}
+
+/* ---------------------------------------------------------------------
+ *  Input
+ * ------------------------------------------------------------------- */
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+
+function toggleMute() {
+  Sound.setMuted(!Sound.muted);
+  Sound.click();
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  Sound.init(); Sound.resume();
+  const p = toLogical(e);
+  mouse.x = p.x; mouse.y = p.y; mouse.valid = e.pointerType !== 'touch';
+
+  if (inRect(p, MUTE_RECT, 5)) { toggleMute(); return; }
+
+  if (mode === 'title') startGame();
+  else if (mode === 'play') {
+    if (inRadar(p)) tryLock(p);
+    else if (!floaters.some(f => f.str === 'USE THE RADAR')) floater(p.x, p.y - 8, 'USE THE RADAR', '#ffffff');
+  }
+  else if (mode === 'over' && overT > 0.35 && inRect(p, RESTART_BTN, 6)) startGame();
+});
+
+canvas.addEventListener('pointermove', e => {
+  const p = toLogical(e);
+  mouse.x = p.x; mouse.y = p.y; mouse.valid = e.pointerType !== 'touch';
+});
+canvas.addEventListener('pointerleave', () => { mouse.valid = false; });
+canvas.addEventListener('pointerup', e => { if (e.pointerType === 'touch') mouse.valid = false; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+window.addEventListener('keydown', e => {
+  Sound.init(); Sound.resume();
+  const k = e.key.toLowerCase();
+  if (k === 'm') { toggleMute(); return; }
+  if (k === ' ' || k === 'enter' || k === 'r') {
+    if (mode === 'title') { e.preventDefault(); startGame(); }
+    else if (mode === 'over' && overT > 0.35) { e.preventDefault(); startGame(); }
+    else if (k === ' ') e.preventDefault();
+  }
+});
+
+/* ---------------------------------------------------------------------
+ *  Main loop
+ * ------------------------------------------------------------------- */
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);   // clamp so tab-switching can't cause huge jumps
+  lastT = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
